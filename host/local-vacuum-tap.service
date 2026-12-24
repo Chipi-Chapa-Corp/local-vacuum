@@ -1,0 +1,25 @@
+[Unit]
+Description=Safe single-device network tap for local-vacuum (no DHCP, fail-open ARP)
+After=network-online.target local-vacuum.service
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=@WORKDIR@
+Environment=PYTHONPATH=@WORKDIR@
+Environment=PYTHONUNBUFFERED=1
+ExecStart=@PYTHON@ -m app.vacuum_tap --interface @INTERFACE@ --device-mac @DEVICE_MAC@ --device-ip @DEVICE_IP@ --gateway @GATEWAY@
+ExecStopPost=-/usr/sbin/nft delete table ip local_vacuum_tap
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15
+TasksMax=64
+MemoryMax=128M
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=local-vacuum-tap
+
+[Install]
+WantedBy=multi-user.target

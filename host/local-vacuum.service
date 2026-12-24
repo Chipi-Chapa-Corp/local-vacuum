@@ -1,0 +1,17 @@
+[Unit]
+Description=Local Tuya Robot Vacuum Control Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=@USER@
+Group=@USER@
+WorkingDirectory=@WORKDIR@
+Environment=PYTHONPATH=@WORKDIR@
+ExecStart=@PYTHON@ -m app.server
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
