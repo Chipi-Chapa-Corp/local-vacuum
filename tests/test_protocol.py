@@ -314,8 +314,11 @@ class ProtocolTests(unittest.TestCase):
                 # Robot reflects silenced DPs and starts moving
                 bridge._apply_dps({"9": "closed", "10": "closed", "45": False, "5": "goto_pos"})
 
-                # 2. Re-targeting mid-flight preserves original saved settings
+                # 2. Re-targeting mid-flight preserves original saved settings and skips already-silenced DPs
                 bridge.goto_spot(-100, 200)
+                self.assertNotIn("9", sent[-1])
+                self.assertNotIn("10", sent[-1])
+                self.assertNotIn("45", sent[-1])
                 bridge._apply_dps({"5": "goto_pos"})
 
                 # 3. Arriving at point automatically restores previous settings
@@ -335,7 +338,15 @@ class ProtocolTests(unittest.TestCase):
                 self.assertNotIn("10", sent[-1])
                 self.assertNotIn("45", sent[-1])
 
-                # 5. Starting room cleaning mid silent-goto restores non-overridden saved settings
+                # 5. Already-closed cistern is not resent on silent goto (avoids redundant "mopping off" cue)
+                bridge.dps.update({"1": False, "5": "charge_done", "9": "max", "10": "closed", "45": True})
+                bridge.goto_spot(20, 30)
+                self.assertEqual(sent[-1]["9"], "closed")
+                self.assertNotIn("10", sent[-1])
+                self.assertEqual(sent[-1]["45"], False)
+                bridge._consume_silent_goto_restore()
+
+                # 6. Starting room cleaning mid silent-goto restores non-overridden saved settings
                 bridge.dps.update({"1": False, "5": "standby", "9": "strong", "10": "low", "45": True})
                 bridge.goto_spot(10, 20)
                 # User manually changes suction to gentle before starting clean -> gentle must win

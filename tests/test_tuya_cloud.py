@@ -149,6 +149,19 @@ class TuyaCloudMapTests(unittest.TestCase):
             finally:
                 bridge.stop()
 
+    def test_is_robot_moving_covers_goto_pos_and_goto_charge(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = VacuumBridge("dev1", "192.0.2.50", "key", Path(tmp), "http://127.0.0.1:53420")
+            try:
+                for moving_status in ("goto_pos", "goto_charge", "cleaning", "zone_clean", "part_clean"):
+                    bridge.dps = {"1": False, "5": moving_status}
+                    self.assertTrue(bridge._is_robot_moving(), moving_status)
+                for idle_status in ("charge_done", "charging", "standby", "sleep", "pos_arrived"):
+                    bridge.dps = {"1": False, "5": idle_status}
+                    self.assertFalse(bridge._is_robot_moving(), idle_status)
+            finally:
+                bridge.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

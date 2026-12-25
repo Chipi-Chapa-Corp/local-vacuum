@@ -95,6 +95,7 @@ DP_NAMES = {
 
 IDLE_STATUSES = {"charge_done", "charging", "standby", "sleep", "pos_arrived"}
 ACTIVE_CLEANING_STATUSES = {"cleaning", "zone_clean", "part_clean"}
+MOVING_STATUSES = ACTIVE_CLEANING_STATUSES | {"goto_pos", "goto_charge"}
 SILENT_GOTO_DPS: dict[str, Any] = {"9": "closed", "10": "closed", "45": False}
 
 
@@ -293,7 +294,7 @@ class VacuumBridge:
 
     def _is_robot_moving(self) -> bool:
         status = str(self.dps.get("5", "") or "")
-        if status in ACTIVE_CLEANING_STATUSES or status == "goto_charge":
+        if status in MOVING_STATUSES:
             return True
         if bool(self.dps.get("1", False)) and status not in IDLE_STATUSES:
             return True
@@ -846,7 +847,13 @@ class VacuumBridge:
                         created_restore = True
                 self._silent_goto_saw_moving = False
                 self._silent_goto_started_at = time.monotonic()
-            dps.update(SILENT_GOTO_DPS)
+            dps.update(
+                {
+                    k: target
+                    for k, target in SILENT_GOTO_DPS.items()
+                    if k not in self.dps or self.dps[k] != target
+                }
+            )
         self._applying_silent_goto = effective_silent
         try:
             return self.set_dps(dps)
