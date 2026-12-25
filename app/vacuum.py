@@ -14,6 +14,7 @@ import tinytuya
 
 from app.landmarks import enrich_object, normalize_object
 from app.map_analytics import MapAnalyticsStore
+from app.tuya_cloud import DEFAULT_CLOUD_ORIGIN, TuyaCloudMapClient
 from app.protocol import (
     decode_faults,
     decode_lay_bin,
@@ -119,6 +120,10 @@ class VacuumBridge:
         data_dir: Path,
         public_base_url: str,
         version: float = 3.3,
+        cloud_origin: str = DEFAULT_CLOUD_ORIGIN,
+        cloud_client_id: str = "",
+        cloud_client_secret: str = "",
+        cloud_poll_sec: float = 2.5,
     ) -> None:
         self.device_id = device_id
         self.ip = ip
@@ -184,8 +189,22 @@ class VacuumBridge:
         self._drive_last_cmd: str = "stop"
         self._drive_active: bool = False
 
+        self._cloud_poll_sec = max(1.0, float(cloud_poll_sec))
+        self._cloud_wake = threading.Event()
+        self._cloud_tail_until: float = 0.0
+        self._cloud_last_sync: float | None = None
+        self._cloud_last_error: str | None = None
+        self._cloud_sync_count: int = 0
+        self._cloud_client = TuyaCloudMapClient(
+            origin=cloud_origin,
+            client_id=cloud_client_id,
+            client_secret=cloud_client_secret,
+            device_id=device_id,
+        )
+
         self._thread = threading.Thread(target=self._run_loop, name="tuya-lan", daemon=True)
         self._drive_thread = threading.Thread(target=self._drive_loop, name="drive-pwm", daemon=True)
+        self._cloud_thread = threading.Thread(target=self._cloud_map_loop, name="tuya-cloud-map", daemon=True)
 
     def _load_meta(self) -> dict[str, Any]:
         default = {
@@ -259,14 +278,70 @@ class VacuumBridge:
     def start(self) -> None:
         self._thread.start()
         self._drive_thread.start()
+        if self._cloud_client.configured:
+            self._cloud_wake.set()
+            self._cloud_thread.start()
 
     def stop(self) -> None:
         self._stop.set()
+        self._cloud_wake.set()
         if self._restore_timer:
             self._restore_timer.cancel()
             self._restore_timer = None
         self.telemetry.close()
         self.map_analytics.close()
+
+    def _is_robot_moving(self) -> bool:
+        status = str(self.dps.get("5", "") or "")
+        if status in ACTIVE_CLEANING_STATUSES or status == "goto_charge":
+            return True
+        if bool(self.dps.get("1", False)) and status not in IDLE_STATUSES:
+            return True
+        return False
+
+    def trigger_cloud_map_sync(self, tail_sec: float = 8.0) -> None:
+        if not self._cloud_client.configured:
+            return
+        self._cloud_tail_until = max(self._cloud_tail_until, time.monotonic() + tail_sec)
+        self._cloud_wake.set()
+
+    def sync_cloud_map_once(self) -> dict[str, Any]:
+        if not self._cloud_client.configured:
+            return {"ok": False, "configured": False}
+        try:
+            changed = self._cloud_client.fetch_changed_binaries()
+            applied: list[dict[str, Any]] = []
+            for fname, blob in changed:
+                applied.append(self.save_uploaded_map(fname, blob))
+            self._cloud_last_sync = time.time()
+            self._cloud_last_error = None
+            self._cloud_sync_count += 1
+            if not applied:
+                self._broadcast({"type": "state", "data": self.snapshot()})
+            return {"ok": True, "updated": applied}
+        except Exception as exc:
+            self._cloud_last_error = str(exc)
+            log.warning("Cloud map sync failed: %s", exc)
+            return {"ok": False, "error": str(exc)}
+
+    def _cloud_map_loop(self) -> None:
+        while not self._stop.is_set():
+            moving = self._is_robot_moving()
+            in_tail = time.monotonic() < self._cloud_tail_until
+            woke = self._cloud_wake.is_set()
+            if moving or in_tail or woke:
+                self._cloud_wake.clear()
+                self.sync_cloud_map_once()
+                wait_sec = self._cloud_poll_sec if (moving or time.monotonic() < self._cloud_tail_until) else 30.0
+            else:
+                wait_sec = 30.0
+            self._cloud_wake.wait(timeout=wait_sec)
+
+    def request_map_sync(self) -> dict[str, Any]:
+        res = self.set_dp(16, "get_both")
+        if self._cloud_client.configured:
+            self.trigger_cloud_map_sync(tail_sec=6.0)
+        return res
 
     def _best_robot_xy(self) -> tuple[int, int]:
         pts = (self.path_data or {}).get("points") or []
@@ -377,6 +452,11 @@ class VacuumBridge:
             named = {DP_NAMES.get(k, f"dp_{k}"): v for k, v in changed.items()}
             self._record_event("dp", named)
             new_status = str(self.dps.get("5", "") or "")
+            if "5" in changed:
+                if new_status in ACTIVE_CLEANING_STATUSES or new_status == "goto_charge":
+                    self.trigger_cloud_map_sync(tail_sec=12.0)
+                elif prev_status in ACTIVE_CLEANING_STATUSES or prev_status == "goto_charge":
+                    self.trigger_cloud_map_sync(tail_sec=12.0)
             if "5" in changed and new_status in IDLE_STATUSES:
                 to_restore: dict[str, Any] | None = None
                 with self._silent_goto_lock:
@@ -915,6 +995,7 @@ class VacuumBridge:
 
         try:
             self.set_dp(16, "get_both", nowait=True)
+            self.trigger_cloud_map_sync(tail_sec=6.0)
         except Exception:
             pass
         if self._wait_for_map_update(prev_map_seq, timeout=2.2):
@@ -968,6 +1049,7 @@ class VacuumBridge:
 
         try:
             self.set_dp(16, "get_both", nowait=True)
+            self.trigger_cloud_map_sync(tail_sec=6.0)
         except Exception:
             pass
         if self._wait_for_map_update(prev_map_seq, timeout=2.2):
@@ -1089,6 +1171,7 @@ class VacuumBridge:
 
         try:
             self.set_dp(16, "get_both", nowait=True)
+            self.trigger_cloud_map_sync(tail_sec=6.0)
         except Exception:
             pass
         if self._wait_for_map_update(prev_map_seq, timeout=1.2):
@@ -1452,6 +1535,13 @@ class VacuumBridge:
             "mapSeq": self._map_seq,
             "mapMeta": map_meta,
             "hasPath": self.path_data is not None,
+            "cloudMap": {
+                "configured": self._cloud_client.configured,
+                "origin": self._cloud_client.origin,
+                "lastSync": self._cloud_last_sync,
+                "lastError": self._cloud_last_error,
+                "syncCount": self._cloud_sync_count,
+            },
             "tapStatus": self.tap_status_snapshot(),
             "files": self.list_files(),
             "events": self.events[-20:],

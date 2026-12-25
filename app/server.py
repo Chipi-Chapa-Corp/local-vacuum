@@ -18,6 +18,7 @@ APP_DIR = Path(__file__).resolve().parent
 def load_config() -> dict:
     cfg_path = Path(os.environ.get("VACUUM_CONFIG", APP_DIR.parent / "config.json"))
     cfg = json.loads(cfg_path.read_text()) if cfg_path.exists() else {}
+    cloud = cfg.get("tuya_cloud") if isinstance(cfg.get("tuya_cloud"), dict) else {}
     return {
         "device_id": os.environ.get("VACUUM_DEVICE_ID", cfg.get("device_id", "")),
         "ip": os.environ.get("VACUUM_IP", cfg.get("ip", "")),
@@ -27,6 +28,9 @@ def load_config() -> dict:
         "port": int(os.environ.get("VACUUM_PORT", cfg.get("port", 53420))),
         "data_dir": Path(os.environ.get("VACUUM_DATA_DIR", cfg.get("data_dir", str(APP_DIR.parent / "data")))),
         "public_base_url": os.environ.get("VACUUM_PUBLIC_URL", cfg.get("public_base_url", "http://127.0.0.1:53420")),
+        "cloud_origin": os.environ.get("TUYA_CLOUD_ORIGIN", cloud.get("origin", cfg.get("cloud_origin", "https://openapi.tuyaeu.com"))),
+        "cloud_client_id": os.environ.get("TUYA_CLOUD_CLIENT_ID", cloud.get("client_id", cfg.get("cloud_client_id", ""))),
+        "cloud_client_secret": os.environ.get("TUYA_CLOUD_CLIENT_SECRET", cloud.get("client_secret", cfg.get("cloud_client_secret", ""))),
     }
 
 
@@ -185,7 +189,7 @@ def build_app(bridge: VacuumBridge) -> web.Application:
             elif action == "build_push_voice":
                 res = await asyncio.to_thread(bridge.build_and_install_voice_pack)
             elif action == "request_map":
-                res = await asyncio.to_thread(bridge.set_dp, 16, "get_both")
+                res = await asyncio.to_thread(bridge.request_map_sync)
             else:
                 return web.json_response({"error": f"unknown action: {action}"}, status=400)
             return web.json_response({"ok": True, "result": res, "state": bridge.snapshot()})
@@ -420,6 +424,9 @@ def main() -> None:
         data_dir=cfg["data_dir"],
         public_base_url=cfg["public_base_url"],
         version=cfg["version"],
+        cloud_origin=cfg["cloud_origin"],
+        cloud_client_id=cfg["cloud_client_id"],
+        cloud_client_secret=cfg["cloud_client_secret"],
     )
     bridge.start()
     app = build_app(bridge)
