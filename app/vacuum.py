@@ -21,8 +21,8 @@ from app.tuya_cloud import (
     DEFAULT_MOBILE_MQTT_PORT,
     TuyaCloudMapClient,
     TuyaMobileMapClient,
-    TuyaMobileMqttSubscriber,
 )
+from app.tuya_p2p import TuyaP2pMapStreamer
 from app.protocol import (
     decode_faults,
     decode_lay_bin,
@@ -224,10 +224,12 @@ class VacuumBridge:
             mqtt_host=str(mobile_cfg.get("mqtt_host") or DEFAULT_MOBILE_MQTT_HOST),
             mqtt_port=int(mobile_cfg.get("mqtt_port") or DEFAULT_MOBILE_MQTT_PORT),
         )
-        self._mobile_mqtt: TuyaMobileMqttSubscriber | None = (
-            TuyaMobileMqttSubscriber(self._mobile_client, self._on_mobile_map_binary)
-            if self._mobile_client.mqtt_configured
-            else None
+        self._p2p_streamer = TuyaP2pMapStreamer(
+            self._mobile_client,
+            self.ip,
+            on_binary=self._on_mobile_map_binary,
+            is_active=self._is_robot_moving,
+            refresh_interval_sec=max(4.0, self._cloud_poll_sec),
         )
 
         self._thread = threading.Thread(target=self._run_loop, name="tuya-lan", daemon=True)
@@ -304,22 +306,21 @@ class VacuumBridge:
         return None
 
     def _has_cloud_map(self) -> bool:
-        return self._mobile_client.configured or self._cloud_client.configured
+        return self._p2p_streamer.configured or self._cloud_client.configured
 
     def start(self) -> None:
         self._thread.start()
         self._drive_thread.start()
-        if self._mobile_mqtt is not None:
-            self._mobile_mqtt.start()
-        if self._has_cloud_map():
+        if self._p2p_streamer.configured:
+            self._p2p_streamer.start()
+        elif self._cloud_client.configured:
             self._cloud_wake.set()
             self._cloud_thread.start()
 
     def stop(self) -> None:
         self._stop.set()
         self._cloud_wake.set()
-        if self._mobile_mqtt is not None:
-            self._mobile_mqtt.stop()
+        self._p2p_streamer.stop()
         if self._restore_timer:
             self._restore_timer.cancel()
             self._restore_timer = None
@@ -335,7 +336,10 @@ class VacuumBridge:
         return False
 
     def trigger_cloud_map_sync(self, tail_sec: float = 8.0) -> None:
-        if not self._has_cloud_map():
+        if self._p2p_streamer.configured:
+            self._p2p_streamer.trigger(tail_sec=tail_sec)
+            return
+        if not self._cloud_client.configured:
             return
         self._cloud_tail_until = max(self._cloud_tail_until, time.monotonic() + tail_sec)
         self._cloud_wake.set()
@@ -397,13 +401,8 @@ class VacuumBridge:
 
     def request_map_sync(self) -> dict[str, Any]:
         res = self.set_dp(16, "get_both")
-        if self._mobile_client.configured:
-            try:
-                self._mobile_client.publish_dps({"16": "get_both"})
-            except Exception as exc:
-                log.debug("Cloud DP 16 publish failed: %s", exc)
         if self._has_cloud_map():
-            self.trigger_cloud_map_sync(tail_sec=6.0)
+            self.trigger_cloud_map_sync(tail_sec=8.0)
         return res
 
     def _best_robot_xy(self) -> tuple[int, int]:
@@ -519,8 +518,6 @@ class VacuumBridge:
                 if new_status in MOVING_STATUSES:
                     self.trigger_cloud_map_sync(tail_sec=12.0)
                 elif prev_status in MOVING_STATUSES:
-                    if self._mobile_client.configured:
-                        self._cloud_history_pending_at = time.monotonic() + 8.0
                     self.trigger_cloud_map_sync(tail_sec=12.0)
             if "5" in changed and new_status in IDLE_STATUSES:
                 to_restore: dict[str, Any] | None = None
@@ -1631,13 +1628,14 @@ class VacuumBridge:
             "hasPath": self.path_data is not None,
             "cloudMap": {
                 "configured": self._has_cloud_map(),
-                "mode": "mobile" if self._mobile_client.configured else ("openapi" if self._cloud_client.configured else "none"),
-                "origin": self._mobile_client.endpoint if self._mobile_client.configured else self._cloud_client.origin,
-                "mqttConnected": bool(self._mobile_mqtt and self._mobile_mqtt.connected),
-                "lastPushTs": self._mobile_mqtt.last_push_ts if self._mobile_mqtt else None,
-                "lastPushPath": self._mobile_mqtt.last_push_path if self._mobile_mqtt else None,
+                "mode": "p2p" if self._p2p_streamer.configured else ("openapi" if self._cloud_client.configured else "none"),
+                "origin": self._mobile_client.endpoint if self._p2p_streamer.configured else self._cloud_client.origin,
+                "p2pConnected": self._p2p_streamer.connected,
+                "p2pPeer": self._p2p_streamer.peer,
+                "lastPushTs": self._p2p_streamer.last_frame_ts,
+                "lastPushPath": self._p2p_streamer.last_frame_name,
                 "lastSync": self._cloud_last_sync,
-                "lastError": self._cloud_last_error or (self._mobile_mqtt.last_error if self._mobile_mqtt else None),
+                "lastError": self._cloud_last_error or self._p2p_streamer.last_error,
                 "syncCount": self._cloud_sync_count,
             },
             "tapStatus": self.tap_status_snapshot(),
