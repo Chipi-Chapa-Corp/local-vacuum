@@ -14,7 +14,15 @@ import tinytuya
 
 from app.landmarks import enrich_object, normalize_object
 from app.map_analytics import MapAnalyticsStore
-from app.tuya_cloud import DEFAULT_CLOUD_ORIGIN, TuyaCloudMapClient
+from app.tuya_cloud import (
+    DEFAULT_CLOUD_ORIGIN,
+    DEFAULT_MOBILE_ENDPOINT,
+    DEFAULT_MOBILE_MQTT_HOST,
+    DEFAULT_MOBILE_MQTT_PORT,
+    TuyaCloudMapClient,
+    TuyaMobileMapClient,
+    TuyaMobileMqttSubscriber,
+)
 from app.protocol import (
     decode_faults,
     decode_lay_bin,
@@ -94,7 +102,7 @@ DP_NAMES = {
 }
 
 IDLE_STATUSES = {"charge_done", "charging", "standby", "sleep", "pos_arrived"}
-ACTIVE_CLEANING_STATUSES = {"cleaning", "zone_clean", "part_clean"}
+ACTIVE_CLEANING_STATUSES = {"cleaning", "smart", "select_room", "zone_clean", "part_clean"}
 MOVING_STATUSES = ACTIVE_CLEANING_STATUSES | {"goto_pos", "goto_charge"}
 SILENT_GOTO_DPS: dict[str, Any] = {"9": "closed", "10": "closed", "45": False}
 
@@ -125,6 +133,7 @@ class VacuumBridge:
         cloud_client_id: str = "",
         cloud_client_secret: str = "",
         cloud_poll_sec: float = 2.5,
+        tuya_mobile: dict[str, Any] | None = None,
     ) -> None:
         self.device_id = device_id
         self.ip = ip
@@ -193,6 +202,7 @@ class VacuumBridge:
         self._cloud_poll_sec = max(1.0, float(cloud_poll_sec))
         self._cloud_wake = threading.Event()
         self._cloud_tail_until: float = 0.0
+        self._cloud_history_pending_at: float = 0.0
         self._cloud_last_sync: float | None = None
         self._cloud_last_error: str | None = None
         self._cloud_sync_count: int = 0
@@ -201,6 +211,23 @@ class VacuumBridge:
             client_id=cloud_client_id,
             client_secret=cloud_client_secret,
             device_id=device_id,
+        )
+        mobile_cfg = tuya_mobile if isinstance(tuya_mobile, dict) else {}
+        self._mobile_client = TuyaMobileMapClient(
+            device_id=device_id,
+            local_key=local_key,
+            sid=str(mobile_cfg.get("sid") or ""),
+            ecode=str(mobile_cfg.get("ecode") or ""),
+            uid=str(mobile_cfg.get("uid") or ""),
+            device_id_fp=str(mobile_cfg.get("device_id_fp") or ""),
+            endpoint=str(mobile_cfg.get("endpoint") or DEFAULT_MOBILE_ENDPOINT),
+            mqtt_host=str(mobile_cfg.get("mqtt_host") or DEFAULT_MOBILE_MQTT_HOST),
+            mqtt_port=int(mobile_cfg.get("mqtt_port") or DEFAULT_MOBILE_MQTT_PORT),
+        )
+        self._mobile_mqtt: TuyaMobileMqttSubscriber | None = (
+            TuyaMobileMqttSubscriber(self._mobile_client, self._on_mobile_map_binary)
+            if self._mobile_client.mqtt_configured
+            else None
         )
 
         self._thread = threading.Thread(target=self._run_loop, name="tuya-lan", daemon=True)
@@ -276,16 +303,23 @@ class VacuumBridge:
                     pass
         return None
 
+    def _has_cloud_map(self) -> bool:
+        return self._mobile_client.configured or self._cloud_client.configured
+
     def start(self) -> None:
         self._thread.start()
         self._drive_thread.start()
-        if self._cloud_client.configured:
+        if self._mobile_mqtt is not None:
+            self._mobile_mqtt.start()
+        if self._has_cloud_map():
             self._cloud_wake.set()
             self._cloud_thread.start()
 
     def stop(self) -> None:
         self._stop.set()
         self._cloud_wake.set()
+        if self._mobile_mqtt is not None:
+            self._mobile_mqtt.stop()
         if self._restore_timer:
             self._restore_timer.cancel()
             self._restore_timer = None
@@ -301,16 +335,32 @@ class VacuumBridge:
         return False
 
     def trigger_cloud_map_sync(self, tail_sec: float = 8.0) -> None:
-        if not self._cloud_client.configured:
+        if not self._has_cloud_map():
             return
         self._cloud_tail_until = max(self._cloud_tail_until, time.monotonic() + tail_sec)
         self._cloud_wake.set()
 
-    def sync_cloud_map_once(self) -> dict[str, Any]:
-        if not self._cloud_client.configured:
+    def _on_mobile_map_binary(self, fname: str, blob: bytes, map_path: str) -> None:
+        try:
+            self.save_uploaded_map(fname, blob)
+            self._cloud_last_sync = time.time()
+            self._cloud_last_error = None
+            self._cloud_sync_count += 1
+            log.info("Applied live Tuya map push %s (%s, %d bytes)", fname, map_path, len(blob))
+        except Exception as exc:
+            self._cloud_last_error = str(exc)
+            log.warning("Failed to apply pushed map %s: %s", map_path, exc)
+
+    def sync_cloud_map_once(self, *, include_history: bool = False) -> dict[str, Any]:
+        if not self._has_cloud_map():
             return {"ok": False, "configured": False}
         try:
-            changed = self._cloud_client.fetch_changed_binaries()
+            if self._mobile_client.configured:
+                changed = self._mobile_client.fetch_changed_binaries()
+                if not changed and include_history:
+                    changed = self._mobile_client.fetch_latest_history_binaries()
+            else:
+                changed = self._cloud_client.fetch_changed_binaries()
             applied: list[dict[str, Any]] = []
             for fname, blob in changed:
                 applied.append(self.save_uploaded_map(fname, blob))
@@ -327,20 +377,32 @@ class VacuumBridge:
 
     def _cloud_map_loop(self) -> None:
         while not self._stop.is_set():
+            now = time.monotonic()
             moving = self._is_robot_moving()
-            in_tail = time.monotonic() < self._cloud_tail_until
+            in_tail = now < self._cloud_tail_until
             woke = self._cloud_wake.is_set()
-            if moving or in_tail or woke:
+            history_due = self._cloud_history_pending_at > 0.0 and now >= self._cloud_history_pending_at
+            if moving or in_tail or woke or history_due:
                 self._cloud_wake.clear()
-                self.sync_cloud_map_once()
-                wait_sec = self._cloud_poll_sec if (moving or time.monotonic() < self._cloud_tail_until) else 30.0
+                if history_due:
+                    self._cloud_history_pending_at = 0.0
+                self.sync_cloud_map_once(include_history=history_due)
+                now = time.monotonic()
+                wait_sec = self._cloud_poll_sec if (moving or now < self._cloud_tail_until) else 30.0
             else:
                 wait_sec = 30.0
+            if self._cloud_history_pending_at > 0.0:
+                wait_sec = min(wait_sec, max(0.5, self._cloud_history_pending_at - time.monotonic()))
             self._cloud_wake.wait(timeout=wait_sec)
 
     def request_map_sync(self) -> dict[str, Any]:
         res = self.set_dp(16, "get_both")
-        if self._cloud_client.configured:
+        if self._mobile_client.configured:
+            try:
+                self._mobile_client.publish_dps({"16": "get_both"})
+            except Exception as exc:
+                log.debug("Cloud DP 16 publish failed: %s", exc)
+        if self._has_cloud_map():
             self.trigger_cloud_map_sync(tail_sec=6.0)
         return res
 
@@ -454,9 +516,11 @@ class VacuumBridge:
             self._record_event("dp", named)
             new_status = str(self.dps.get("5", "") or "")
             if "5" in changed:
-                if new_status in ACTIVE_CLEANING_STATUSES or new_status == "goto_charge":
+                if new_status in MOVING_STATUSES:
                     self.trigger_cloud_map_sync(tail_sec=12.0)
-                elif prev_status in ACTIVE_CLEANING_STATUSES or prev_status == "goto_charge":
+                elif prev_status in MOVING_STATUSES:
+                    if self._mobile_client.configured:
+                        self._cloud_history_pending_at = time.monotonic() + 8.0
                     self.trigger_cloud_map_sync(tail_sec=12.0)
             if "5" in changed and new_status in IDLE_STATUSES:
                 to_restore: dict[str, Any] | None = None
@@ -831,7 +895,6 @@ class VacuumBridge:
         effective_silent = (not self._is_actively_cleaning()) if silent is None else bool(silent)
         frame = encode_spot_clean_0x16(x, y)
         self.active_target = {"kind": "spot", "x": x, "y": y, "ts": time.time()}
-        self.map_analytics.record_event("goto", "Go to target", x, y, severity="info", detail={"silent": effective_silent})
         dps: dict[str, Any] = {"4": "pose", "15": frame}
         created_restore = False
         if effective_silent:
@@ -1401,6 +1464,11 @@ class VacuumBridge:
         self._broadcast({"type": "state", "data": self.snapshot()})
         return self.rooms_with_areas()
 
+    @staticmethod
+    def _is_default_room_name(name: str, rid: int) -> bool:
+        cleaned = name.strip().lower()
+        return cleaned in (f"room {rid}", f"room{rid}")
+
     def save_uploaded_map(self, filename: str, data: bytes) -> dict[str, Any]:
         safe = Path(filename).name
         if not safe.endswith(".bin"):
@@ -1413,10 +1481,13 @@ class VacuumBridge:
             self.path_data = decoded
             self.meta["activePathFile"] = safe
             self.save_meta()
-            ingest = self.map_analytics.ingest_path(decoded["points"], source_key=f"{safe}:{len(data)}")
+            hotspots = 0
+            if not self._is_robot_moving():
+                ingest = self.map_analytics.ingest_path(decoded["points"], source_key=f"{safe}:{len(data)}")
+                hotspots = len(ingest["hotspots"])
             self._bump_map_seq()
             self._broadcast({"type": "state", "data": self.snapshot()})
-            return {"file": safe, "kind": "path", "points": len(decoded["points"]), "hotspots": len(ingest["hotspots"])}
+            return {"file": safe, "kind": "path", "points": len(decoded["points"]), "hotspots": hotspots}
         decoded = decode_lay_bin(data)
         decoded["file"] = safe
         self.map_data = decoded
@@ -1425,14 +1496,30 @@ class VacuumBridge:
         if decoded.get("embeddedRooms"):
             palette = ["#d6a447", "#45a97c", "#4c86e8", "#d9656b", "#9b72cf", "#3aa8b0"]
             existing = {int(r["id"]): r for r in self.meta.get("rooms", [])}
+            embedded_ids = {int(r["id"]) for r in decoded["embeddedRooms"]}
+            unused_custom = [
+                r
+                for rid, r in existing.items()
+                if rid not in embedded_ids and r.get("name") and not self._is_default_room_name(str(r["name"]), rid)
+            ]
             merged_rooms: list[dict[str, Any]] = []
             for i, r in enumerate(decoded["embeddedRooms"]):
                 rid = int(r["id"])
+                area = float(r.get("areaM2", 0) or 0)
                 prev = existing.get(rid)
                 embedded_name = str(r.get("name") or f"Room {rid}")
+                is_default_embedded = self._is_default_room_name(embedded_name, rid)
+                if prev is None and is_default_embedded and unused_custom:
+                    best = min(
+                        unused_custom,
+                        key=lambda cand: abs(float(cand.get("areaM2", 0) or 0) - area),
+                    )
+                    unused_custom.remove(best)
+                    prev = best
                 prev_name = str(prev["name"]).strip() if prev and prev.get("name") else ""
-                is_default_embedded = embedded_name == f"Room {rid}"
-                name = prev_name if (prev_name and (is_default_embedded or prev_name != f"Room {rid}")) else embedded_name
+                prev_rid = int(prev["id"]) if prev else rid
+                has_custom_prev = bool(prev_name) and not self._is_default_room_name(prev_name, prev_rid)
+                name = prev_name if (prev_name and (is_default_embedded or has_custom_prev)) else embedded_name
                 color = (prev.get("color") if prev else None) or palette[i % len(palette)]
                 merged_rooms.append(
                     {
@@ -1543,10 +1630,14 @@ class VacuumBridge:
             "mapMeta": map_meta,
             "hasPath": self.path_data is not None,
             "cloudMap": {
-                "configured": self._cloud_client.configured,
-                "origin": self._cloud_client.origin,
+                "configured": self._has_cloud_map(),
+                "mode": "mobile" if self._mobile_client.configured else ("openapi" if self._cloud_client.configured else "none"),
+                "origin": self._mobile_client.endpoint if self._mobile_client.configured else self._cloud_client.origin,
+                "mqttConnected": bool(self._mobile_mqtt and self._mobile_mqtt.connected),
+                "lastPushTs": self._mobile_mqtt.last_push_ts if self._mobile_mqtt else None,
+                "lastPushPath": self._mobile_mqtt.last_push_path if self._mobile_mqtt else None,
                 "lastSync": self._cloud_last_sync,
-                "lastError": self._cloud_last_error,
+                "lastError": self._cloud_last_error or (self._mobile_mqtt.last_error if self._mobile_mqtt else None),
                 "syncCount": self._cloud_sync_count,
             },
             "tapStatus": self.tap_status_snapshot(),

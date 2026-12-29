@@ -10,5 +10,14 @@
     "origin": "https://openapi.tuyaeu.com",
     "client_id": "",
     "client_secret": ""
+  },
+  "tuya_mobile": {
+    "endpoint": "https://a1-eu.lifeaiot.com/api.json",
+    "mqtt_host": "m1-eu.lifeaiot.com",
+    "mqtt_port": 8883,
+    "sid": "",
+    "ecode": "",
+    "uid": "",
+    "device_id_fp": ""
   }
 }

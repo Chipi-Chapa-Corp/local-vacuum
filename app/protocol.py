@@ -323,6 +323,11 @@ def decode_lay_bin(raw: bytes) -> dict[str, Any]:
         total_len = struct.unpack(">I", raw[18:22])[0]
         comp_len = struct.unpack(">H", raw[22:24])[0]
 
+    if version >= 2:
+        cx = cx - ox
+        cy = oy - cy
+        ox = -ox
+
     body = raw[header_len:]
     if comp_len > 0 and comp_len <= len(body):
         decompressed = decompress_lz4_block(body[:comp_len], total_len)

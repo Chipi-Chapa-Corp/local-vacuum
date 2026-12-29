@@ -19,6 +19,7 @@ def load_config() -> dict:
     cfg_path = Path(os.environ.get("VACUUM_CONFIG", APP_DIR.parent / "config.json"))
     cfg = json.loads(cfg_path.read_text()) if cfg_path.exists() else {}
     cloud = cfg.get("tuya_cloud") if isinstance(cfg.get("tuya_cloud"), dict) else {}
+    mobile = cfg.get("tuya_mobile") if isinstance(cfg.get("tuya_mobile"), dict) else {}
     return {
         "device_id": os.environ.get("VACUUM_DEVICE_ID", cfg.get("device_id", "")),
         "ip": os.environ.get("VACUUM_IP", cfg.get("ip", "")),
@@ -31,6 +32,15 @@ def load_config() -> dict:
         "cloud_origin": os.environ.get("TUYA_CLOUD_ORIGIN", cloud.get("origin", cfg.get("cloud_origin", "https://openapi.tuyaeu.com"))),
         "cloud_client_id": os.environ.get("TUYA_CLOUD_CLIENT_ID", cloud.get("client_id", cfg.get("cloud_client_id", ""))),
         "cloud_client_secret": os.environ.get("TUYA_CLOUD_CLIENT_SECRET", cloud.get("client_secret", cfg.get("cloud_client_secret", ""))),
+        "tuya_mobile": {
+            "sid": os.environ.get("TUYA_MOBILE_SID", mobile.get("sid", "")),
+            "ecode": os.environ.get("TUYA_MOBILE_ECODE", mobile.get("ecode", "")),
+            "uid": os.environ.get("TUYA_MOBILE_UID", mobile.get("uid", "")),
+            "device_id_fp": os.environ.get("TUYA_MOBILE_DEVICE_FP", mobile.get("device_id_fp", "")),
+            "endpoint": os.environ.get("TUYA_MOBILE_ENDPOINT", mobile.get("endpoint", "https://a1-eu.lifeaiot.com/api.json")),
+            "mqtt_host": os.environ.get("TUYA_MOBILE_MQTT_HOST", mobile.get("mqtt_host", "m1-eu.lifeaiot.com")),
+            "mqtt_port": int(os.environ.get("TUYA_MOBILE_MQTT_PORT", mobile.get("mqtt_port", 8883))),
+        },
     }
 
 
@@ -427,6 +437,7 @@ def main() -> None:
         cloud_origin=cfg["cloud_origin"],
         cloud_client_id=cfg["cloud_client_id"],
         cloud_client_secret=cfg["cloud_client_secret"],
+        tuya_mobile=cfg["tuya_mobile"],
     )
     bridge.start()
     app = build_app(bridge)

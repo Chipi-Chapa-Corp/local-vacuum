@@ -1445,9 +1445,9 @@ svg { flex-shrink: 0; }
         </div>
 
         <div class="map-actions-bar" style="margin-left:auto">
-          <button class="pill-btn active" id="btnLayerHeat" title="Heatmap">Heat</button>
-          <button class="pill-btn active" id="btnLayerEvents" title="Map events">Events</button>
-          <button class="pill-btn active" id="btnLayerDiff" title="Dynamic objects diff">Diff</button>
+          <button class="pill-btn" id="btnLayerHeat" title="Heatmap">Heat</button>
+          <button class="pill-btn" id="btnLayerEvents" title="Map events">Events</button>
+          <button class="pill-btn" id="btnLayerDiff" title="Dynamic objects diff">Diff</button>
           <span class="layer-sep"></span>
           <button class="pill-btn active" id="btn2D">2D</button>
           <button class="pill-btn" id="btn3D">3D</button>
@@ -1967,7 +1967,14 @@ const state = {
   mapRaster: null,
   heatCanvas: null,
   mapLayers: null,
-  layers: { heat: true, events: true, diff: true },
+  layers: (() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem('silly-layers') || '{}');
+      return { heat: Boolean(saved.heat), events: Boolean(saved.events), diff: Boolean(saved.diff) };
+    } catch {
+      return { heat: false, events: false, diff: false };
+    }
+  })(),
   selectedEvent: null,
   analytics: null,
   view: 'map',
@@ -5415,9 +5422,11 @@ $('btnLocate').onclick = () => sendCommand('seek', { action: 'seek' });
 $('btn2D').onclick = () => { state.viewMode = '2d'; $('btn2D').classList.add('active'); $('btn3D').classList.remove('active'); renderMap(); };
 $('btn3D').onclick = () => { state.viewMode = '3d'; $('btn3D').classList.add('active'); $('btn2D').classList.remove('active'); renderMap(); };
 const bindLayerToggle = (id, key) => {
+  $(id).classList.toggle('active', Boolean(state.layers[key]));
   $(id).onclick = () => {
     state.layers[key] = !state.layers[key];
     $(id).classList.toggle('active', state.layers[key]);
+    try { localStorage.setItem('silly-layers', JSON.stringify(state.layers)); } catch {}
     if (key === 'events' && !state.layers.events) closeEventCard();
     renderMap();
   };

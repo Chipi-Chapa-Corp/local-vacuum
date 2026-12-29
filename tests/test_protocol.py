@@ -255,6 +255,15 @@ class ProtocolTests(unittest.TestCase):
         cells = base64.b64decode(parsed["cellTypesB64"])
         self.assertEqual(list(cells[:4]), [3, 1, 3, 1])
 
+    def test_decode_lay_bin_v2_converts_grid_origin_and_charger(self) -> None:
+        pixels = bytes([(1 << 3) | 7] * 16)
+        hdr = struct.pack(">BHBHHhhHhhIH", 2, 1, 1, 4, 4, 1540, 760, 5, 1666, 713, 16, 0)
+        parsed = decode_lay_bin(hdr + pixels)
+        self.assertEqual(parsed["originX"], -1540)
+        self.assertEqual(parsed["originY"], 760)
+        self.assertEqual(parsed["chargerX"], 126)
+        self.assertEqual(parsed["chargerY"], 47)
+
     def test_decode_rou_bin(self) -> None:
         pts = struct.pack(">hhhh", -100, 200, -90, 210)
         rou = struct.pack(">BHBBIHH", 1, 7, 1, 0, 2, 90, 0) + pts
